@@ -11,8 +11,9 @@ from . import config
 from . import sysops
 from . import certbot
 from . import settings
+from .connection_policy import read_policy
 from pymongo import MongoClient
-from datetime import datetime, timedelta
+from datetime import datetime
 
 ___user_configuration_cache = {}
 ___user_configuration_updated_at = None
@@ -39,40 +40,9 @@ def ___update_user_configuration_cache(db=None):
             client = config.get_mongo_client()
             db = client[config.MONGODB_DB_NAME]
 
-        ___default_max_ips = settings.get_default_max_ips(db)
-
-        ___user_configuration_cache = {}
-        default_max_ips = int(settings.get_default_max_ips(db))
-        for user in list(db.users.find()):
-            user_active_until = user.get("user_active_until", '')
-            if user_active_until == '':
-                user_active_until = datetime.now() + timedelta(days=365)
-            else:
-                try:
-                    user_active_until = datetime.strptime(user_active_until, '%Y-%m-%d %H:%M')
-                except:
-                    user_active_until = datetime.now() + timedelta(days=365)
-
-            user_max_ips = int(user.get("max_ips", default_max_ips))
-            user_monthly_traffic = float(user.get("monthly_traffic", -1))
-            user_traffic_this_month = float(user.get("__cache_traffic_this_month", '0'))
-            user_has_traffic_remaining = user_monthly_traffic < 0 or user_traffic_this_month < user_monthly_traffic
-            
-            user_daily_traffic = float(user.get("daily_traffic", -1))
-            user_traffic_today = float(user.get("__cache_traffic_today", '0'))
-            user_has_daily_traffic_remaining = user_daily_traffic < 0 or user_traffic_today < user_daily_traffic
-
-            user_active = user_active_until > datetime.now()
-
-            cur_user_config = {
-                'max_ips': user_max_ips,
-                'monthly_traffic': user_monthly_traffic,
-                'active_until': user_active_until,
-                'active': user_active,
-                'has_traffic_remaining': user_has_traffic_remaining and user_has_daily_traffic_remaining,
-            } 
-            ___user_configuration_cache[user["_id"]] = cur_user_config
-            ___user_configuration_cache[user["connect_url"]] = cur_user_config
+        default, by_connection, by_panel = read_policy(db)
+        ___default_max_ips = default
+        ___user_configuration_cache = {**by_panel, **by_connection}
         ___user_configuration_updated_at = datetime.utcnow()
 
     return ___user_configuration_cache
@@ -85,18 +55,14 @@ def ___get_max_ips(panel_id_or_connect_url, db=None):
         ___update_user_configuration_cache(db)
         user = ___user_configuration_cache.get(panel_id_or_connect_url, None)
         if user is None:
-            return ___default_max_ips
-        if user['active'] == False:
+            return ___default_max_ips if ___default_max_ips is not None else 5
+        cap, expiry = user
+        if expiry and datetime.now().timestamp() >= expiry:
             return 0
-        if user['has_traffic_remaining'] == False:
-            return 0
-        user_max_ips = user['max_ips']
-        if user_max_ips <= 0:
-            return ___default_max_ips
-        return user_max_ips
+        return cap
     except:
         traceback.print_exc()
-        return ___default_max_ips
+        return ___default_max_ips if ___default_max_ips is not None else 5
 
 def create_user(note, referrer=None, max_ips=None):
     client = config.get_mongo_client()

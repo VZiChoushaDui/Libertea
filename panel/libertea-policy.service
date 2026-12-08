@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish Libertea connection policy
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory={rootpath}
+EnvironmentFile={rootpath}/.env
+ExecStart=/usr/bin/python3 {rootpath}/panel/panel/connection_policy.py {rootpath}/data/haproxy-lists/connection-policy.v1
+TimeoutStartSec=25s

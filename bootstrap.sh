@@ -121,6 +121,9 @@ elif [ "$COMMAND" = "uninstall" ]; then
     echo " ** Removing systemd service..."
     systemctl disable libertea-panel.service
     rm -f /etc/systemd/system/libertea-panel.service
+    systemctl disable --now libertea-policy.timer >/dev/null 2>&1
+    systemctl stop libertea-policy.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/libertea-policy.service /etc/systemd/system/libertea-policy.timer
 
     echo " ** Removing proxy systemd services..."
     systemctl stop libertea-proxy-ssh-tunnel-0.service >/dev/null 2>&1

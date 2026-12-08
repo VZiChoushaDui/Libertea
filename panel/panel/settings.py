@@ -23,6 +23,7 @@ def set_default_max_ips(val, db=None):
         client = config.get_mongo_client()
         db = client[config.MONGODB_DB_NAME]
     db.settings.update_one({"_id": "default_max_ips"}, {"$set": {"value": val}}, upsert=True)
+    sysops.publish_connection_policy(db)
 
 def get_secondary_proxy_use_80_instead_of_443(db=None):
     ### DEPRECATED ###

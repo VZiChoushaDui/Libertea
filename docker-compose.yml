@@ -69,6 +69,7 @@ services:
     volumes:
       - ./haproxy:/usr/local/etc/haproxy/
       - ./haproxy/script.lua:/haproxy-files/script.lua
+      - ./haproxy/entrypoint.sh:/entrypoint.sh:ro
       - ./data/haproxy-lists:/haproxy-files/lists
       - /etc/ssl/ha-certs:/etc/ssl/ha-certs
       # - /var/lib/haproxy:/home/haproxy_stats
@@ -81,11 +82,17 @@ services:
       # - panel
       - log-parser
   camouflage-nginx-fallback:
+    logging:
+      options:
+        max-size: 10m
     image: nginx:latest
     container_name: libertea-camouflage-nginx-fallback
     ports:
       - "127.0.0.1:25898:80"
   provider-trojan-ws:
+    logging:
+      options:
+        max-size: 10m
     image: libertea/provider-trojan-ws
     network_mode: host
     container_name: libertea-provider-trojan-ws
@@ -95,6 +102,9 @@ services:
       - './data/certs/selfsigned/cert.pem:/etc/xray/cert.pem:ro'
       - './data/certs/selfsigned/privkey.pem:/etc/xray/privkey.pem:ro'
   provider-trojan-grpc:
+    logging:
+      options:
+        max-size: 10m
     image: libertea/provider-trojan-grpc
     network_mode: host
     container_name: libertea-provider-trojan-grpc
@@ -104,6 +114,9 @@ services:
       - './data/certs/selfsigned/cert.pem:/etc/xray/cert.pem:ro'
       - './data/certs/selfsigned/privkey.pem:/etc/xray/privkey.pem:ro'
   provider-vless-ws:
+    logging:
+      options:
+        max-size: 10m
     image: libertea/provider-vless-ws
     network_mode: host
     container_name: libertea-provider-vless-ws
@@ -113,6 +126,9 @@ services:
       - './data/certs/selfsigned/cert.pem:/etc/xray/cert.pem:ro'
       - './data/certs/selfsigned/privkey.pem:/etc/xray/privkey.pem:ro'
   provider-vless-grpc:
+    logging:
+      options:
+        max-size: 10m
     image: libertea/provider-vless-grpc
     network_mode: host
     container_name: libertea-provider-vless-grpc
@@ -122,6 +138,9 @@ services:
       - './data/certs/selfsigned/cert.pem:/etc/xray/cert.pem:ro'
       - './data/certs/selfsigned/privkey.pem:/etc/xray/privkey.pem:ro'
   provider-vmess-grpc:
+    logging:
+      options:
+        max-size: 10m
     image: libertea/provider-vmess-grpc
     network_mode: host
     container_name: libertea-provider-vmess-grpc
@@ -132,6 +151,9 @@ services:
       - './data/certs/selfsigned/privkey.pem:/etc/xray/privkey.pem:ro'
   
   provider-shadowsocks-v2ray:
+    logging:
+      options:
+        max-size: 10m
     environment:
       - FIREWALL_OUTBOUND_UDP_PORTS=${FIREWALL_OUTBOUND_UDP_PORTS}
       - FIREWALL_OUTBOUND_TCP_PORTS=${FIREWALL_OUTBOUND_TCP_PORTS}

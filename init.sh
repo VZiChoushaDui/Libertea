@@ -681,6 +681,17 @@ if [ "$mongo_ready" -ne 1 ]; then
     exit 1
 fi
 echo ""
+echo "    - Publishing the HAProxy connection policy..."
+mkdir -p ./data/haproxy-lists
+cp panel/libertea-policy.service panel/libertea-policy.timer /etc/systemd/system/
+sed -i "s|{rootpath}|$DIR|g" /etc/systemd/system/libertea-policy.service
+systemctl daemon-reload
+systemctl enable libertea-policy.timer
+# A failed first publish must not abort install. HAProxy keeps the previous
+# snapshot and continues to admit users who were already allowed.
+systemctl start libertea-policy.service || echo "    - WARNING: connection policy was not published; HAProxy will keep the previous snapshot."
+systemctl start libertea-policy.timer || echo "    - WARNING: connection policy timer was not started."
+echo ""
 echo "    - Starting remaining containers..."
 # camouflage-nginx-fallback and rsyslog are the only services not on host
 # networking, so they're the only ones whose port docker just released on

@@ -1,10 +1,12 @@
 import os
 import shutil
 import time
+import traceback
 import pymongo
 import threading
 from . import config
 from . import settings
+from .acl_files import camouflage_host_and_port, list_entry, publish_lists
 
 def run_command(command):
     # go to root directory
@@ -44,107 +46,95 @@ def haproxy_renew_certs():
     
     return False
 
+def haproxy_lists_dir():
+    return config.get_root_dir() + 'data/haproxy-lists'
+
 def haproxy_ensure_folder():
-    folder = config.get_root_dir() + 'data/haproxy-lists'
+    folder = haproxy_lists_dir()
     if not os.path.exists(folder):
         try:
             os.makedirs(folder)
         except:
             pass
 
+def publish_connection_policy(db=None):
+    """Refresh the admission snapshot. Failure must not disturb live users."""
+    try:
+        from .connection_policy import publish
+        if db is None:
+            db = config.get_mongo_client()[config.MONGODB_DB_NAME]
+        publish(db, haproxy_lists_dir() + '/connection-policy.v1')
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+
+def _publish_haproxy_lists(build):
+    changed = publish_lists(haproxy_lists_dir(), build)
+    if changed:
+        return haproxy_reload()
+    return True
+
 def haproxy_update_users_list():
-    count = 0
-    haproxy_ensure_folder()
-    with open(config.get_root_dir() + 'data/haproxy-lists/valid-user-endpoints.lst', 'w') as f:
-        client = config.get_mongo_client()
-        db = client[config.MONGODB_DB_NAME]
-        users = db.users
-        for user in users.find():
-            # write each user to file
-            f.write('/' + user['connect_url'] + '/' + '\n')
-            f.write('/' + user['connect_url'] + '___' + '\n')
-            count += 1
-
-    print("Wrote " + str(count) + " users to haproxy-lists/valid-user-endpoints.lst")
-
-    count = 0
-    with open(config.get_root_dir() + 'data/haproxy-lists/valid-panel-endpoints.lst', 'w') as f:
-        client = config.get_mongo_client()
-        db = client[config.MONGODB_DB_NAME]
-        users = db.users
-        for user in users.find():
-            # write each user to file
-            f.write('/' + user['_id'] + '/' + '\n')
-            count += 1
-        f.write('/' + config.get_proxy_connect_uuid() + '/' + '\n')
-        f.write('/' + config.get_proxy_configuration_uuid() + '/' + '\n')
-        count += 1
-    print("Wrote " + str(count) + " users to haproxy-lists/valid-panel-endpoints.lst")
-
-    return haproxy_reload()
+    def build():
+        db = config.get_mongo_client()[config.MONGODB_DB_NAME]
+        user_lines = []
+        panel_lines = []
+        user_count = 0
+        for user in db.users.find():
+            conn = list_entry(user.get('connect_url'))
+            panel_id = list_entry(user.get('_id'))
+            if conn:
+                user_lines.append('/' + conn + '/\n')
+                user_lines.append('/' + conn + '___\n')
+                user_count += 1
+            if panel_id:
+                panel_lines.append('/' + panel_id + '/\n')
+        for key in (config.get_proxy_connect_uuid(), config.get_proxy_configuration_uuid()):
+            token = list_entry(key)
+            if token:
+                panel_lines.append('/' + token + '/\n')
+        print("Wrote " + str(user_count) + " users to haproxy-lists/valid-user-endpoints.lst")
+        print("Wrote " + str(len(panel_lines)) + " users to haproxy-lists/valid-panel-endpoints.lst")
+        return {
+            'valid-user-endpoints.lst': ''.join(user_lines),
+            'valid-panel-endpoints.lst': ''.join(panel_lines),
+        }
+    publish_connection_policy()
+    return _publish_haproxy_lists(build)
 
 def haproxy_update_domains_list():
-    count = 0
-    haproxy_ensure_folder()
-    with open(config.get_root_dir() + 'data/haproxy-lists/domains.lst', 'w') as f:
-        client = config.get_mongo_client()
-        db = client[config.MONGODB_DB_NAME]
-        domains = db.domains
-        for domain in domains.find():
-            # write each domain to file
-            f.write(domain['_id'] + '\n')
-            count += 1
-
-    print("Wrote " + str(count) + " domains to haproxy-lists/domains.lst")
-    return haproxy_reload()
+    def build():
+        db = config.get_mongo_client()[config.MONGODB_DB_NAME]
+        lines = []
+        for domain in db.domains.find():
+            token = list_entry(domain.get('_id'))
+            if token:
+                lines.append(token + '\n')
+        print("Wrote " + str(len(lines)) + " domains to haproxy-lists/domains.lst")
+        return {'domains.lst': ''.join(lines)}
+    return _publish_haproxy_lists(build)
 
 def haproxy_update_camouflage_list():
-    haproxy_ensure_folder()
-    camouflage_domain = settings.get_camouflage_domain()
-    with open(config.get_root_dir() + 'data/haproxy-lists/camouflage-hosts.lst', 'w') as f:
-        camouflage_domain_name = camouflage_domain
-        if camouflage_domain_name:
-            if camouflage_domain_name.startswith('https://'):
-                camouflage_domain_name = camouflage_domain_name[8:]
-            elif camouflage_domain_name.startswith('http://'):
-                camouflage_domain_name = camouflage_domain_name[7:]
-
-            if '/' in camouflage_domain_name:
-                camouflage_domain_name = camouflage_domain_name.split('/')[0]
-            if ':' in camouflage_domain_name:
-                camouflage_domain_name = camouflage_domain_name.split(':')[0]
-
-        f.write(camouflage_domain_name + '\n')
-    print("Wrote " + camouflage_domain_name + " to haproxy-lists/camouflage-hosts.lst")
-    
-    camouflage_port = 443
-    try:
-        if camouflage_domain:
-            camouflage_domain_name = camouflage_domain.split('/')[2]
-            if ':' in camouflage_domain_name:
-                camouflage_port = int(camouflage_domain_name.split(':')[1])
-            elif camouflage_domain.startswith('http://'):
-                camouflage_port = 80
-            else:
-                camouflage_port = 443
-    except:
-        print("Error parsing port from " + camouflage_domain)
-
-    with open(config.get_root_dir() + 'data/haproxy-lists/camouflage-port.lst', 'w') as f:
-        f.write(str(camouflage_port) + '\n')
-
-    print("Wrote " + str(camouflage_port) + " to haproxy-lists/camouflage-port.lst")
-
+    def build():
+        domain = settings.get_camouflage_domain()
+        host, port = camouflage_host_and_port(domain)
+        print("Wrote " + host + " to haproxy-lists/camouflage-hosts.lst")
+        print("Wrote " + str(port) + " to haproxy-lists/camouflage-port.lst")
+        return {
+            'camouflage-hosts.lst': host + '\n',
+            'camouflage-port.lst': str(port) + '\n',
+        }
+    # Reload even when the hostname file is unchanged so a new DNS answer is picked up.
+    publish_lists(haproxy_lists_dir(), build)
     return haproxy_reload()
 
 def haproxy_update_cgnat_enabled_flag():
-    haproxy_ensure_folder()
-    enabled = settings.get_cgnat_bucketing_enabled()
-    with open(config.get_root_dir() + 'data/haproxy-lists/cgnat-enabled.lst', 'w') as f:
-        f.write(('1' if enabled else '0') + '\n')
-
-    print("Wrote cgnat bucketing enabled=" + str(enabled) + " to haproxy-lists/cgnat-enabled.lst")
-    return haproxy_reload()
+    def build():
+        enabled = settings.get_cgnat_bucketing_enabled()
+        print("Wrote cgnat bucketing enabled=" + str(enabled) + " to haproxy-lists/cgnat-enabled.lst")
+        return {'cgnat-enabled.lst': ('1' if enabled else '0') + '\n'}
+    return _publish_haproxy_lists(build)
 
 SINGBOX_SERVICE = 'libertea-outbound-direct.service'
 

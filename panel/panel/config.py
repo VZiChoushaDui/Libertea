@@ -6,6 +6,7 @@ import requests
 from pytz import timezone
 from datetime import datetime, timedelta
 from pymongo import MongoClient
+from .mongo_settings import MONGODB_DB_NAME, MONGODB_HOST, MONGODB_USER
 
 print("Initializing...")
 
@@ -21,16 +22,11 @@ socket.getaddrinfo = new_getaddrinfo
 def get_libertea_branch():
     return os.environ.get('LIBERTEA_BRANCH_NAME')
 
-LIBERTEA_VERSION = 1047
+LIBERTEA_VERSION = 1048
 LIBERTEA_PROXY_VERSION = 1007
 VERSION_ENDPOINT = "https://raw.githubusercontent.com/VZiChoushaDui/Libertea/" + get_libertea_branch() + "/version.txt"
 
 HAPROXY_CONTAINER_NAME = 'libertea-haproxy'
-
-# MONGODB_HOST = "libertea-mongodb:27017"
-MONGODB_HOST = "localhost:27017"
-MONGODB_USER = "root"
-MONGODB_DB_NAME = "panel"
 
 JWT_VALID_TIME = timedelta(hours=24)
 

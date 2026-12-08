@@ -1,7 +1,3 @@
-local socket = require("socket")
-local http = require("socket.http")
-local ltn12 = require("ltn12")
-
 core.Info("Hello HAProxy!\n")
 
 -- User connected IP limitations will be in the last (ip_user_connected_list_items * flush_interval) secs.
@@ -9,16 +5,20 @@ local path_ips_list_count = 10
 local ip_user_connected_list_items = 2
 local flush_interval = 30 -- seconds
 local connected_ip_log_interval = 10 * 60 -- seconds
-local max_ips_cache_duration = 5 * 60 -- seconds
+local policy_path = "/haproxy-files/lists/connection-policy.v1"
+-- A late or missing snapshot must not disconnect users who were already allowed.
+local policy = {}
+local policy_version = nil
+local policy_time = 0
+local policy_state = nil
+local last_limit_warning = {}
 
 local function getTimestamp()
-    return os.time(os.date("!*t"))
+    return os.time()
 end
 
-local max_ips_cache = {}
 local last_flush = getTimestamp()
 local last_connected_ip_log = getTimestamp()
-local last_max_ips_cache_flush = getTimestamp()
 
 local path_ips_list = {}
 for i = 1, path_ips_list_count do
@@ -48,41 +48,81 @@ local function setContains(set, key)
 end
 
 
-local getMaxIps = function(txn, username)
-    if getTimestamp() - last_max_ips_cache_flush > max_ips_cache_duration then
-        max_ips_cache = {}
-        last_max_ips_cache_flush = getTimestamp()
+local function note_policy_state(state)
+    if state == policy_state then
+        return
     end
-    
-    if setContains(max_ips_cache, username) then
-        log("Max ips for " .. username .. " is in cache: " .. max_ips_cache[username] .. "\n")
-        return max_ips_cache[username]
+    if state == "current" then
+        core.Info("Connection policy: " .. state)
+    else
+        core.Warning("Connection policy: " .. state)
     end
-
-    local HOSTCONTROLLER_API_KEY = txn.f:env("HOSTCONTROLLER_API_KEY")
-
-    local body = {}
-    local r, msg = http.request { 
-        url = "http://127.0.0.1:1000/api/maxIps?connId=" .. username,
-        method = "GET",
-        headers = { ["X-API-KEY"] = HOSTCONTROLLER_API_KEY },
-        sink = ltn12.sink.table(body),
-        create = function()
-            local req_sock = socket.tcp()
-            req_sock:settimeout(0.1, 't')
-            return req_sock
-        end
-    }
-    if r == nil then
-        logWarn("Error while getting max ips for " .. username .. ": " .. msg)
-        return 9999
-    end
-    log("Max ips for " .. username .. ": " .. table.concat(body))
-    
-    local max_ips = tonumber(table.concat(body))
-    max_ips_cache[username] = max_ips
-    return max_ips
+    policy_state = state
 end
+
+local function parse_policy(f)
+    local header = f:read("*l") or ""
+    local stamp, version, count = header:match("^v1 (%d+) (%x+) (%d+) %d+$")
+    stamp, count = tonumber(stamp), tonumber(count)
+    if not stamp or not count or #version ~= 32 or stamp > os.time() + 5 then
+        return false
+    end
+    if version == policy_version then
+        return true
+    end
+
+    local updated = {}
+    local n = 0
+    for line in f:lines() do
+        local key, cap, expires = line:match("^(%x+) (%d+) (%d+)$")
+        if not key or #key % 2 ~= 0 then
+            return false
+        end
+        key = key:gsub("%x%x", function(pair)
+            return string.char(tonumber(pair, 16))
+        end)
+        if updated[key] then
+            return false
+        end
+        updated[key] = {cap = tonumber(cap), expires = tonumber(expires)}
+        n = n + 1
+    end
+    if n ~= count then
+        return false
+    end
+    policy, policy_version, policy_time = updated, version, stamp
+    return true
+end
+
+local function refresh_policy()
+    local loaded = false
+    local f = io.open(policy_path, "r")
+    if f then
+        local ok, result = pcall(parse_policy, f)
+        f:close()
+        loaded = ok and result
+    end
+    local state = "current"
+    if policy_time == 0 then
+        state = "not loaded; admitting users until a snapshot is available"
+    elseif not loaded then
+        state = "read failed; keeping the last good snapshot"
+    elseif os.time() - policy_time > 120 then
+        state = "publisher late; keeping the last good snapshot"
+    end
+    note_policy_state(state)
+end
+
+core.register_init(refresh_policy)
+core.register_task(function()
+    while true do
+        local ok, err = pcall(refresh_policy)
+        if not ok then
+            core.Warning("Connection policy refresh failed: " .. tostring(err))
+        end
+        core.msleep(5000)
+    end
+end)
 
 local function getLength(set)
     local count = 0
@@ -186,30 +226,21 @@ local whitelist_domains = {}
 
 local function flush_if_needed()
     local now = getTimestamp()
-    if now - last_flush > flush_interval then
+    local elapsed = now - last_flush
+    if elapsed >= flush_interval or elapsed < 0 then
+        local steps = elapsed < 0 and path_ips_list_count or math.min(path_ips_list_count, math.floor(elapsed / flush_interval))
         last_flush = now
-        
-        -- rotate path_ips_list, and flush the newest 
-        for i = path_ips_list_count, 2, -1 do
-            path_ips_list[i] = path_ips_list[i - 1]
+        for i = path_ips_list_count, 1, -1 do
+            path_ips_list[i] = i > steps and path_ips_list[i - steps] or {}
         end
-        path_ips_list[1] = {}
-
-        logWarn("Flushed path_ips\n")
     end
     if now - last_connected_ip_log > connected_ip_log_interval then
         last_connected_ip_log = now
-        total_ips = 0
-        logWarn("*** Connected ips ***\n")
-        for username, ips in pairs(path_ips_list[path_ips_list_count]) do
+        local total_ips = 0
+        for _, ips in pairs(path_ips_list[path_ips_list_count]) do
             total_ips = total_ips + getLength(ips)
-            logWarn("   " .. username .. " connected ips: " .. getLength(ips) .. "\n")
-            -- for ip, _ in pairs(ips) do
-            --     logWarn("      " .. ip .. "\n")
-            -- end
         end
         logWarn("Total connected ips: " .. total_ips .. "\n")
-        logWarn("***\n")
     end
 end
 
@@ -263,12 +294,26 @@ local function auth_request(txn)
         
         -- check if user ip is already in path_ips table, if not add the ip to the list
         if not setContains(path_ips_list[1][username], count_key) then
-            -- check if user has reached max number of ips
-            local maxIps = getMaxIps(txn, username)
-            if getLength(path_ips_list[ip_user_connected_list_items][username]) >= maxIps then
-                logWarn("User " .. username .. " has reached max number of " .. maxIps ..  " ips. Will deny request from " .. user_ip .. " on " .. hostname .. "\n")
-                txn:set_var("txn.auth_response_successful", false)
-                return
+            -- No snapshot, or this account is not in it yet: keep admitting.
+            -- A panel or publisher hiccup must not degrade a user we cannot prove is over limit.
+            local rule = policy_time ~= 0 and policy[username] or nil
+            if rule ~= nil then
+                local maxIps = rule.cap
+                if rule.expires > 0 and os.time() >= rule.expires then
+                    maxIps = 0
+                end
+                local recent = path_ips_list[ip_user_connected_list_items][username]
+                local already_recent = setContains(recent, count_key)
+                if maxIps <= 0 or (not already_recent and getLength(recent) >= maxIps) then
+                    local now = os.time()
+                    local previous = last_limit_warning[username]
+                    if not previous or now < previous or now - previous >= 60 then
+                        logWarn("User " .. username .. " has reached max number of " .. maxIps .. " ips. Will deny request from " .. user_ip .. " on " .. hostname .. "\n")
+                        last_limit_warning[username] = now
+                    end
+                    txn:set_var("txn.auth_response_successful", false)
+                    return
+                end
             end
 
             for i = 1, path_ips_list_count do

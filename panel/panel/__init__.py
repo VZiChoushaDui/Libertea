@@ -46,6 +46,7 @@ def periodic_update_users_stats(signal):
     for user in users:
         utils.update_user_stats_cache(user['panel_id'])
     stats.cleanup_json_cache(force=True)
+    sysops.publish_connection_policy()
     log_cron(cron_uid, "DONE updating users stats cache")
 
 @uwsgidecorators.timer(33 * 60)
