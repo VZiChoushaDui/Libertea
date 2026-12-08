@@ -47,6 +47,10 @@ class MullvadDeviceLimitError(MullvadError):
     """The account already holds the maximum number of devices."""
 
 
+class MullvadDeviceMissingError(MullvadError):
+    """The recorded device no longer exists, so its key cannot be reused."""
+
+
 def normalize_account(value):
     """Mullvad account numbers are digits only, so spacing and dashes are noise."""
     return re.sub(r'[^0-9]', '', str(value or ''))
@@ -122,6 +126,64 @@ def generate_wireguard_keypair():
     )
 
 
+_api_proxies = threading.local()
+
+
+class _via_outbound_proxy:
+    """Retry Mullvad API calls through an outbound when the host path fails."""
+
+    def __init__(self, proxies):
+        self.proxies = proxies
+
+    def __enter__(self):
+        self._previous = getattr(_api_proxies, 'value', None)
+        _api_proxies.value = self.proxies
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _api_proxies.value = self._previous
+        return False
+
+
+def _socks_proxies(port):
+    if not port:
+        return None
+    proxy = 'socks5h://127.0.0.1:%s' % port
+    return {'http': proxy, 'https': proxy}
+
+
+def _http(method, url, **kwargs):
+    """Request directly, then through the active outbound if that connection fails.
+
+    api.mullvad.net is often reset or TLS-interrupted on the host network. The
+    tunnel can still reach it, on the same path the HTTP status check uses.
+    An HTTP error response is returned as-is; only transport failures are retried.
+    """
+    try:
+        return requests.request(method, url, **kwargs)
+    except requests.RequestException as direct_error:
+        proxies = getattr(_api_proxies, 'value', None)
+        if not proxies or kwargs.get('proxies'):
+            raise
+        try:
+            return requests.request(method, url, proxies=proxies, **kwargs)
+        except requests.RequestException:
+            raise direct_error
+
+
+def _reusable_keys(current, account):
+    """True when this outbound can move to another relay without new keys."""
+    if not current:
+        return False
+    if normalize_account(current.get('mullvad_account')) != normalize_account(account):
+        return False
+    return bool(
+        current.get('wg_private_key')
+        and current.get('wg_local_address')
+        and current.get('mullvad_device_id')
+    )
+
+
 def fetch_relays(force=False):
     now = time.time()
     with _relay_lock:
@@ -133,7 +195,7 @@ def fetch_relays(force=False):
         if cached is None and now - _relay_cache['error_at'] < RELAY_ERROR_TTL:
             raise MullvadError(_relay_cache['error'])
     try:
-        response = requests.get(RELAYS_URL, timeout=RELAY_TIMEOUT)
+        response = _http('GET', RELAYS_URL, timeout=RELAY_TIMEOUT)
         response.raise_for_status()
         data = response.json()
     except Exception as e:
@@ -296,7 +358,8 @@ def _get_access_token(account, force_refresh=False):
         if cached and cached[1] > now + 30:
             return cached[0]
     try:
-        response = requests.post(
+        response = _http(
+            'POST',
             AUTH_URL,
             json={'account_number': account},
             timeout=REQUEST_TIMEOUT,
@@ -332,7 +395,7 @@ def _device_request(method, url, account, **kwargs):
         headers['Authorization'] = 'Bearer ' + _get_access_token(account, force_refresh=refresh)
         headers.setdefault('Content-Type', 'application/json')
         try:
-            response = requests.request(method, url, headers=headers, **kwargs)
+            response = _http(method, url, headers=headers, **kwargs)
         except Exception as e:
             raise MullvadError('Mullvad API request failed: ' + str(e))
         if response.status_code not in (401, 403):
@@ -357,10 +420,57 @@ def delete_device(account, device_id):
     if not account or not device_id:
         return False
     try:
-        response = _device_request('DELETE', DEVICES_URL.rstrip('/') + '/' + str(device_id), account)
-        return response.status_code < 400 or response.status_code == 404
+        return _device_delete_status(account, device_id) in ('deleted', 'missing')
     except Exception:
         return False
+
+
+def _device_delete_status(account, device_id):
+    """'deleted' frees a slot. 'missing' means it was already gone and did not."""
+    response = _device_request('DELETE', DEVICES_URL.rstrip('/') + '/' + str(device_id), account)
+    if response.status_code < 400:
+        return 'deleted'
+    if response.status_code == 404:
+        return 'missing'
+    return 'failed'
+
+
+def _is_missing_device(exc):
+    text = str(exc).lower()
+    return 'device_not_found' in text or 'no such device' in text or 'device not found' in text
+
+
+def list_devices(account):
+    response = _device_request('GET', DEVICES_URL, account)
+    if response.status_code >= 400:
+        raise MullvadError('Could not list Mullvad devices: ' + _api_error_message(response))
+    try:
+        payload = response.json()
+    except Exception:
+        raise MullvadError('Mullvad device list was not JSON.')
+    if isinstance(payload, dict):
+        payload = payload.get('devices') or payload.get('items') or []
+    if not isinstance(payload, list):
+        raise MullvadError('Mullvad device list was not a list.')
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _free_device_slot(account, keep_ids=()):
+    """Drop the oldest other device so a replacement can be registered.
+
+    Used only when this outbound's own device is already gone and the account
+    is full. Deleting the recorded id in that case frees nothing.
+    """
+    keep = {str(item) for item in keep_ids if item}
+    others = [item for item in list_devices(account) if str(item.get('id')) not in keep]
+    if not others:
+        raise MullvadDeviceLimitError('This Mullvad account has no device that can be replaced.')
+    others.sort(key=lambda item: str(item.get('created') or ''))
+    victim = others[0]
+    if _device_delete_status(account, victim.get('id')) != 'deleted':
+        raise MullvadError('Could not free a Mullvad device slot.')
+    print('Freed a Mullvad device slot by removing %s' % (victim.get('name') or victim.get('id')), flush=True)
+    return victim
 
 
 def _is_device_limit(response):
@@ -409,12 +519,16 @@ def replace_device_key(account, device_id, pubkey):
     return {'wg_local_address': _addresses_from_device(payload)}
 
 
-def _register_or_rotate_keys(account, current):
+def _register_or_rotate_keys(account, current, allow_new_device=True):
     """Return fresh WireGuard keys bound to a Mullvad device on this account.
 
     A device that gets replaced is reported as mullvad_stale_device rather than
     deleted, so the outbound keeps a working identity until the new config is
     proven good. Callers settle it with commit_device_swap/rollback_device_swap.
+
+    allow_new_device=False only replaces the key on the current device. Automatic
+    rotation uses that so a failed API call cannot delete the working device and
+    then abort, which used to leave the server unchanged.
     """
     priv, pub = generate_wireguard_keypair()
     old_account = normalize_account((current or {}).get('mullvad_account'))
@@ -427,17 +541,27 @@ def _register_or_rotate_keys(account, current):
             info['wg_private_key'] = priv
             info['mullvad_device_id'] = old_device
             return info
-        except MullvadError:
-            pass
+        except MullvadError as exc:
+            if not allow_new_device:
+                if _is_missing_device(exc):
+                    raise MullvadDeviceMissingError(str(exc))
+                raise
+    elif not allow_new_device:
+        raise MullvadError('No Mullvad device is available to rotate keys on.')
 
     reclaimed = False
     try:
         info = create_device(account, pub)
     except MullvadDeviceLimitError:
-        # Freeing a slot only helps when the full account is the one we own a
-        # device on, so a different account must simply report the limit.
-        if not (same_account and old_device) or not delete_device(account, old_device):
-            raise
+        # A 404 on our own id means it was already gone, so that delete does not
+        # free a slot. Drop the oldest other device instead of aborting.
+        freed = False
+        if same_account and old_device and _device_delete_status(account, old_device) == 'deleted':
+            freed = True
+        if not freed:
+            if not same_account:
+                raise
+            _free_device_slot(account, keep_ids=[old_device])
         reclaimed = True
         info = create_device(account, pub)
 
@@ -503,8 +627,13 @@ def _wg_fields_from_relay(relay, key_info, keep_keys=None):
     return fields
 
 
-def rotate(data, current=None, rotate_keys=None):
-    """Pick a server (and optionally new keys) and return WG/runtime fields."""
+def rotate(data, current=None, rotate_keys=None, keep_keys_on_failure=False):
+    """Pick a server (and optionally new keys) and return WG/runtime fields.
+
+    Automatic rotation sets keep_keys_on_failure. A Mullvad API, device-limit, or
+    key-generation failure must not cancel the server change: the same device key
+    is valid on every relay, so another server still changes the exit IP.
+    """
     account = normalize_account(data.get('mullvad_account') or (current or {}).get('mullvad_account'))
     if not account:
         raise MullvadError('Mullvad account number is required.')
@@ -523,7 +652,24 @@ def rotate(data, current=None, rotate_keys=None):
     key_info = None
     keep_keys = current
     if need_keys:
-        key_info = _register_or_rotate_keys(account, current)
+        try:
+            key_info = _register_or_rotate_keys(
+                account, current, allow_new_device=not keep_keys_on_failure,
+            )
+        except MullvadDeviceMissingError as exc:
+            # The stored key is not registered anymore. Keeping it and only
+            # changing the relay leaves a tunnel that cannot pass traffic, so
+            # the HTTP check never observes a status. Register a replacement.
+            if not keep_keys_on_failure:
+                raise
+            print('Mullvad device is gone; registering a replacement: ' + str(exc), flush=True)
+            key_info = _register_or_rotate_keys(account, current, allow_new_device=True)
+        except Exception as exc:
+            if not (keep_keys_on_failure and _reusable_keys(current, account)):
+                raise
+            print('Mullvad key rotation failed; changing server with the current keys: ' + str(exc), flush=True)
+            key_info = None
+            keep_keys = current
     fields = _wg_fields_from_relay(relay, key_info, keep_keys=keep_keys)
     fields['mullvad_account'] = account
     return fields
@@ -634,7 +780,8 @@ def _http_check(ob, socks_port):
             method, url, proxies=proxies, timeout=20, allow_redirects=False,
         )
         return response.status_code
-    except Exception:
+    except Exception as exc:
+        print('Mullvad HTTP check failed for %s: %s' % (url, exc), flush=True)
         return None
 
 
@@ -743,10 +890,11 @@ def tick():
             if (ob.get('mullvad_stale_device') or {}).get('device_id'):
                 _save_rotate(outbound_id, commit_device_swap(ob))
                 ob['mullvad_stale_device'] = None
+            port = socks_port_for(ob, all_obs)
             do_rotate = _due_for_time_rotate(ob, now)
             http_status = None
+            http_matched = False
             if _due_for_http_check(ob, now):
-                port = socks_port_for(ob, all_obs)
                 if port is not None:
                     http_status = _http_check(ob, port)
                 patch = {
@@ -756,17 +904,35 @@ def tick():
                 _save_rotate(outbound_id, patch)
                 ob.update(patch)
                 if _http_should_rotate(ob, http_status):
+                    print('Mullvad HTTP check got %s; rotating %s' % (
+                        http_status, ob.get('name') or outbound_id), flush=True)
                     do_rotate = True
+                    http_matched = True
             if not do_rotate:
                 continue
             try:
-                fields = rotate(ob, ob, rotate_keys=bool(ob.get('mullvad_rotate_keys', True)))
+                # A failed key/API call must not cancel the server change. Retry
+                # that call through the tunnel, and keep the current keys if it
+                # still fails — they work on every Mullvad relay.
+                with _via_outbound_proxy(_socks_proxies(port)):
+                    fields = rotate(
+                        ob, ob,
+                        rotate_keys=bool(ob.get('mullvad_rotate_keys', True)),
+                        keep_keys_on_failure=True,
+                    )
                 fields['mullvad_last_http_check_at'] = now
                 _save_rotate(outbound_id, fields)
                 ob_module.reset_health(ob['index'])
                 rotated += 1
+                print('Rotated Mullvad %s to %s' % (
+                    ob.get('name') or outbound_id, fields.get('mullvad_hostname')), flush=True)
             except Exception:
                 traceback.print_exc()
+                if http_matched:
+                    # The status still demands a rotate. Don't wait out the check
+                    # interval before trying again.
+                    _save_rotate(outbound_id, {'mullvad_last_http_check_at': None})
+                    ob['mullvad_last_http_check_at'] = None
         if rotated:
             success, error = sysops.apply_outbound_config()
             if not success:
@@ -777,12 +943,14 @@ def tick():
 
 
 def _agent_loop():
+    # Tick before sleeping so a restart does not wait a full minute to honor a
+    # status that already matched, or a schedule that is already due.
     while True:
-        time.sleep(TICK_INTERVAL)
         try:
             tick()
         except Exception:
             traceback.print_exc()
+        time.sleep(TICK_INTERVAL)
 
 
 _agent_lock_fd = None
